@@ -3867,11 +3867,31 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_DOWNSAMPLE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], 1); break; }
         case CMD_COPY_BUFFER_TO_TEXTURE: copy_buffer_to_texture(r->x[0], x); break;
         case CMD_COPY_TEXTURE_TO_BUFFER: copy_texture_to_buffer(x, r->x[3]); break;
-        case CMD_COPY_BUFFER_TO_BUFFER:
+        case CMD_COPY_BUFFER_TO_BUFFER: {
+            static int hz_flush = -1;
+            if (hz_flush < 0) hz_flush = getenv("BDSP_HZ_FLUSH") != NULL;
+            uint64_t src_a = r->x[0], dst_a = r->x[1], sz = r->x[2];
+            if (!sz) break;
+            // Fast path: when both src and dst lie in the imported guest heap and do not overlap, copy on the GPU in command order
+            // (eliminates ~25 full CPU/GPU flushes per frame along water/beaches while preserving compute/draw ordering).
+            bool overlap = src_a < dst_a + sz && dst_a < src_a + sz;
+            if (!hz_flush && !overlap && gmem_buf && src_a >= HEAP_BASE && dst_a >= HEAP_BASE &&
+                src_a - HEAP_BASE + sz <= gmem_size && dst_a - HEAP_BASE + sz <= gmem_size) {
+                vk_end_pass();
+                VkCommandBuffer cb = vk_cmd();
+                vk_full_barrier(cb);
+                VkBufferCopy cp = {src_a - HEAP_BASE, dst_a - HEAP_BASE, sz};
+                vkCmdCopyBuffer(cb, gmem_buf, gmem_buf, 1, &cp);
+                vk_full_barrier(cb);
+                guest_copy_flush();
+                break;
+            }
             wait_why = "buffer -> buffer copy";
             renderer_flush();
-            memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
+            memmove((void *)(uintptr_t)dst_a, (void *)(uintptr_t)src_a, sz);
+            guest_copy_flush();
             break;
+        }
         default: break;
         }
         p += r->size;

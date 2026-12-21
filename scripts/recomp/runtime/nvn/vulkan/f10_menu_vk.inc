@@ -15,6 +15,7 @@ enum {
     F10_ROW_WINMODE,
     F10_ROW_WINSIZE,
     F10_ROW_PROFILE,
+    F10_ROW_MSAA,
     F10_ROW_AUDIO,
     F10_ROW_VOLUME,
     F10_ROW_PAUSE,
@@ -36,6 +37,7 @@ static struct {
     int fullscreen;     // 0=Windowed, 1=Fullscreen
     int size_idx;       // 0..3 into kF10WinSizes
     int handheld;       // 0=1080p Docked, 1=720p Handheld (saved for next launch)
+    int no_msaa;        // 1=Off (Fast iGPU), 0=4x MSAA (saved for next launch)
     int pause_in_menu;  // 1=pause game while F10 menu is open
     int volume_pct;     // 0..100 in steps of 10
     int muted;          // 0=On, 1=Muted
@@ -65,6 +67,7 @@ static struct {
     .hud = 1,
     .size_idx = 1,
     .handheld = 1,
+    .no_msaa = 1,
     .pause_in_menu = 1,
     .volume_pct = 100,
     .req_fullscreen = -1,
@@ -89,6 +92,7 @@ static void f10_save_cfg_locked(void) {
     fprintf(f, "fullscreen=%d\n", M.fullscreen);
     fprintf(f, "size_idx=%d\n", M.size_idx);
     fprintf(f, "handheld=%d\n", M.handheld);
+    fprintf(f, "no_msaa=%d\n", M.no_msaa);
     fprintf(f, "pause_in_menu=%d\n", M.pause_in_menu);
     fprintf(f, "volume=%d\n", M.volume_pct);
     fprintf(f, "muted=%d\n", M.muted);
@@ -101,6 +105,8 @@ static void f10_load_cfg_locked(void) {
     snprintf(M.backup_status, sizeof M.backup_status, "[ CREATE BACKUP ]");
     const char *hh_env = getenv("BDSP_HANDHELD");
     if (hh_env && *hh_env) M.handheld = atoi(hh_env) != 0;
+    const char *msaa_env = getenv("BDSP_NO_MSAA");
+    if (msaa_env && *msaa_env) M.no_msaa = atoi(msaa_env) != 0;
     const char *hud_env = getenv("BDSP_PERF_HUD");
     if (hud_env && *hud_env) {
         int h = atoi(hud_env);
@@ -118,6 +124,7 @@ static void f10_load_cfg_locked(void) {
         else if (sscanf(line, "fullscreen=%d", &v) == 1) { M.fullscreen = v != 0; M.req_fullscreen = M.fullscreen; }
         else if (sscanf(line, "size_idx=%d", &v) == 1 && v >= 0 && v < 4) M.size_idx = v;
         else if (sscanf(line, "handheld=%d", &v) == 1 && !hh_env) M.handheld = v != 0;
+        else if (sscanf(line, "no_msaa=%d", &v) == 1 && !msaa_env) M.no_msaa = v != 0;
         else if (sscanf(line, "pause_in_menu=%d", &v) == 1) M.pause_in_menu = v != 0;
         else if (sscanf(line, "volume=%d", &v) == 1 && v >= 0 && v <= 100) M.volume_pct = (v / 10) * 10;
         else if (sscanf(line, "muted=%d", &v) == 1) M.muted = v != 0;
@@ -223,6 +230,10 @@ static void f10_step_row_locked(int row, int dir) {
         break;
     case F10_ROW_PROFILE:
         M.handheld = !M.handheld;
+        f10_save_cfg_locked();
+        break;
+    case F10_ROW_MSAA:
+        M.no_msaa = !M.no_msaa;
         f10_save_cfg_locked();
         break;
     case F10_ROW_AUDIO:
@@ -541,6 +552,7 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     int fs = M.fullscreen;
     int sz_idx = M.size_idx;
     int hh = M.handheld;
+    int no_msaa = M.no_msaa;
     int muted = M.muted;
     int vol = M.volume_pct;
     int pause_opt = M.pause_in_menu;
@@ -621,6 +633,7 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
             "Window Mode",
             "Window Size",
             "Render Profile (Restart)",
+            "MSAA 4x (Restart)",
             "Audio Output",
             "Master Volume",
             "Pause While Menu Open",
@@ -634,6 +647,7 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
         snprintf(vals[F10_ROW_WINMODE], 48, "< %s >", fs ? "Fullscreen" : "Windowed");
         snprintf(vals[F10_ROW_WINSIZE], 48, "< %dx%d >", kF10WinSizes[sz_idx][0], kF10WinSizes[sz_idx][1]);
         snprintf(vals[F10_ROW_PROFILE], 48, "< %s >", hh ? "720p Handheld" : "1080p Docked");
+        snprintf(vals[F10_ROW_MSAA], 48, "< %s >", no_msaa ? "Off (Fast iGPU)" : "4x (Original)");
         snprintf(vals[F10_ROW_AUDIO], 48, "< %s >", muted ? "Muted" : "On");
         snprintf(vals[F10_ROW_VOLUME], 48, "< %d%% >", vol);
         snprintf(vals[F10_ROW_PAUSE], 48, "< %s >", pause_opt ? "On" : "Off");

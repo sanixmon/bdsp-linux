@@ -305,7 +305,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         while (sz > 1) { sz >>= 1; m++; }
         if (levels > m) levels = m;
     }
-    uint32_t samples = t->samples > 1 ? t->samples : 1;
+    static int no_msaa = -1;
+    if (no_msaa < 0) no_msaa = getenv("BDSP_NO_MSAA") && atoi(getenv("BDSP_NO_MSAA"));
+    uint32_t samples = (!no_msaa && t->samples > 1) ? t->samples : 1;
     if (samples > 1) levels = 1;
     VkFormat vf = mf.vf;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;

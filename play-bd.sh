@@ -23,6 +23,8 @@ while [ $# -gt 0 ]; do
     --qt) USE_QT=1; shift ;;
     --docked) export BDSP_HANDHELD=0; shift ;;
     --handheld) export BDSP_HANDHELD=1; shift ;;
+    --msaa) export BDSP_NO_MSAA=0; shift ;;
+    --no-msaa) export BDSP_NO_MSAA=1; shift ;;
     --fps) export BDSP_FPS="$2"; shift 2 ;;
     --hud) export BDSP_MANGOHUD=1; shift ;;
     --window) WIN_SIZE="$2"; shift 2 ;;
@@ -54,6 +56,10 @@ if [ -f "$MENU_CFG" ]; then
     cfg_hh="$(sed -n 's/^handheld=//p' "$MENU_CFG" | tail -n1)"
     [ -n "$cfg_hh" ] && export BDSP_HANDHELD="$cfg_hh"
   fi
+  if [ -z "${BDSP_NO_MSAA:-}" ]; then
+    cfg_msaa="$(sed -n 's/^no_msaa=//p' "$MENU_CFG" | tail -n1)"
+    [ -n "$cfg_msaa" ] && export BDSP_NO_MSAA="$cfg_msaa"
+  fi
   if [ -z "${BDSP_FPS:-}" ]; then
     cfg_fps="$(sed -n 's/^fps=//p' "$MENU_CFG" | tail -n1)"
     [ -n "$cfg_fps" ] && export BDSP_FPS="$cfg_fps"
@@ -62,6 +68,9 @@ fi
 
 # Handheld mode (720p internal render = 2.25x less fillrate than 1080p docked on UHD 620).
 export BDSP_HANDHELD="${BDSP_HANDHELD:-1}"
+
+# Disable 4x MSAA G-buffer by default on UHD 620 (cuts fillrate & bandwidth up to 4x; override with --msaa or F10 menu).
+export BDSP_NO_MSAA="${BDSP_NO_MSAA:-1}"
 
 # Frame rate cap (in-window hotkeys: F10=Settings Menu, F5=30, F6=60, F7=120; F1-F4=window sizes)
 export BDSP_FPS="${BDSP_FPS:-60}"
