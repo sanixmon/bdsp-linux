@@ -22,6 +22,7 @@
 #define TRIGGER_ON 10000    // analog trigger counted as pressed (the Pro Controller's ZL/ZR report 0 or full)
 
 static int pad_log;
+__attribute__((weak)) int menu_handle_pad(PadState *s) { (void)s; return 0; }
 #ifdef _WIN32
 static SDL_ThreadID pad_owner;
 static int pad_ready, pad_focused = 1, pad_combined;
@@ -208,6 +209,7 @@ static void *pad_thread(void *arg) {
         hotplug();
         PadState s;
         poll_pads(&s);
+        if (menu_handle_pad(&s)) memset(&s, 0, sizeof s);
         input_pad_set(&s);
         input_tick();
 #ifdef __linux__
@@ -343,7 +345,10 @@ void pad_sdl_poll_main(void) {
     SDL_UpdateGamepads();
     hotplug();
     PadState state = {0};
-    if (pad_focused) poll_pads(&state);
+    if (pad_focused) {
+        poll_pads(&state);
+        if (menu_handle_pad(&state)) memset(&state, 0, sizeof state);
+    }
     log_state(&state);
     input_pad_set(&state);
     input_tick();

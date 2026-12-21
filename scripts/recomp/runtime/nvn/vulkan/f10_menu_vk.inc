@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include "audio_output.h"
+#include "input.h"
 #include "victory_cry.h"
 #include "exp_mult.h"
 
@@ -124,6 +125,17 @@ static struct {
     // keepalive redraw thread while paused in menu
     int keepalive_running;
     pthread_t keepalive_th;
+    // gamepad polling state (250 Hz from pad_sdl.c: Start+Select / +/- toggle & full menu nav)
+    uint64_t pad_prev_buttons;
+    uint64_t pad_suppress_mask;
+    int pad_chord_prev;
+    int pad_stick_dir;
+    int pad_prev_dir;
+    int pad_rep_dir;
+    uint64_t pad_rep_next_ns;
+    // keyboard +/- chord state
+    int kb_plus_held;
+    int kb_minus_held;
 } M = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .base_fps = 60,
@@ -626,7 +638,10 @@ bool menu_handle_event(const SDL_Event *e) {
 
     if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) {
         SDL_Keycode k = e->key.key;
-        if (k == SDLK_F10) {
+        if (k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS) M.kb_plus_held = 1;
+        if (k == SDLK_MINUS || k == SDLK_KP_MINUS) M.kb_minus_held = 1;
+        if (k == SDLK_F10 || (M.kb_plus_held && M.kb_minus_held &&
+            (k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS || k == SDLK_MINUS || k == SDLK_KP_MINUS))) {
             f10_set_open_locked(!M.open);
             pthread_mutex_unlock(&M.lock);
             return true;
@@ -673,8 +688,11 @@ bool menu_handle_event(const SDL_Event *e) {
                 return true;
             }
         }
-    } else if (e->type == SDL_EVENT_KEY_UP && e->key.key == SDLK_TAB) {
-        if (M.turbo_hold) {
+    } else if (e->type == SDL_EVENT_KEY_UP) {
+        SDL_Keycode k = e->key.key;
+        if (k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS) M.kb_plus_held = 0;
+        if (k == SDLK_MINUS || k == SDLK_KP_MINUS) M.kb_minus_held = 0;
+        if (k == SDLK_TAB && M.turbo_hold) {
             M.turbo_hold = 0;
             f10_apply_fps_locked();
             pthread_mutex_unlock(&M.lock);
@@ -766,6 +784,110 @@ bool menu_handle_event(const SDL_Event *e) {
     }
     pthread_mutex_unlock(&M.lock);
     return consumed;
+}
+
+// Called at 250 Hz by pad_sdl.c before passing PadState to the game.
+// Handles Start+Select (+/-) menu toggle and full D-Pad / Left-Stick / L,R / A,B navigation.
+int menu_handle_pad(PadState *s) {
+    if (!s || swkbd_ui_active()) return 0;
+    pthread_mutex_lock(&M.lock);
+    f10_load_cfg_locked();
+
+    uint64_t b = s->buttons;
+    const uint64_t kChord = (1ull << PB_PLUS) | (1ull << PB_MINUS);
+    int chord_now = ((b & kChord) == kChord);
+    int toggled_this_tick = 0;
+
+    if (chord_now && !M.pad_chord_prev) {
+        f10_set_open_locked(!M.open);
+        M.pad_suppress_mask |= kChord;
+        M.pad_rep_dir = 0;
+        toggled_this_tick = 1;
+    }
+    M.pad_chord_prev = chord_now;
+
+    if (!M.open) {
+        M.pad_prev_buttons = b;
+        M.pad_stick_dir = 0;
+        M.pad_prev_dir = 0;
+        M.pad_rep_dir = 0;
+        if (M.pad_suppress_mask) {
+            M.pad_suppress_mask &= b;
+            s->buttons &= ~M.pad_suppress_mask;
+        }
+        pthread_mutex_unlock(&M.lock);
+        return 0;
+    }
+
+    if (!toggled_this_tick) {
+        uint64_t now = SDL_GetTicksNS();
+        int nrows = f10_tab_rows(M.tab);
+        int *sel = &M.selected[M.tab];
+
+        // Analog left stick -> dominant cardinal direction with hysteresis (ly > 0 is UP)
+        int32_t lx = s->stick[0], ly = s->stick[1];
+        int32_t ax = lx < 0 ? -lx : lx;
+        int32_t ay = ly < 0 ? -ly : ly;
+        int sdir = M.pad_stick_dir;
+        if (ax < 10000 && ay < 10000) {
+            sdir = 0;
+        } else if (ax >= 18000 || ay >= 18000) {
+            if (ax > ay) sdir = (lx > 0) ? 8 : 4;   // RIGHT : LEFT
+            else sdir = (ly > 0) ? 1 : 2;           // UP : DOWN
+        }
+        M.pad_stick_dir = sdir;
+
+        int dir_now = sdir;
+        if (b & (1ull << PB_UP))    dir_now |= 1;
+        if (b & (1ull << PB_DOWN))  dir_now |= 2;
+        if (b & (1ull << PB_LEFT))  dir_now |= 4;
+        if (b & (1ull << PB_RIGHT)) dir_now |= 8;
+
+        int dir_edge = dir_now & ~M.pad_prev_dir;
+        int fire_dir = 0;
+        if (dir_edge) {
+            // Prioritize vertical over horizontal if pressed on same tick
+            fire_dir = (dir_edge & 1) ? 1 : (dir_edge & 2) ? 2 : (dir_edge & 4) ? 4 : 8;
+            M.pad_rep_dir = fire_dir;
+            M.pad_rep_next_ns = now + 320000000ull; // 320 ms initial delay
+        } else if (M.pad_rep_dir && (dir_now & M.pad_rep_dir)) {
+            if (now >= M.pad_rep_next_ns) {
+                fire_dir = M.pad_rep_dir;
+                M.pad_rep_next_ns = now + 95000000ull; // 95 ms repeat
+            }
+        } else {
+            M.pad_rep_dir = 0;
+        }
+        M.pad_prev_dir = dir_now;
+
+        if (fire_dir == 1) *sel = (*sel + nrows - 1) % nrows;
+        else if (fire_dir == 2) *sel = (*sel + 1) % nrows;
+        else if (fire_dir == 4 && f10_row_is_steppable(M.tab, *sel)) f10_step_row_locked(*sel, -1);
+        else if (fire_dir == 8 && f10_row_is_steppable(M.tab, *sel)) f10_step_row_locked(*sel, +1);
+
+        uint64_t pressed = b & ~M.pad_prev_buttons;
+        if (pressed & ((1ull << PB_L) | (1ull << PB_ZL))) {
+            M.tab = (M.tab + F10_TAB_COUNT - 1) % F10_TAB_COUNT;
+        } else if (pressed & ((1ull << PB_R) | (1ull << PB_ZR))) {
+            M.tab = (M.tab + 1) % F10_TAB_COUNT;
+        } else if (pressed & (1ull << PB_A)) {
+            f10_step_row_locked(*sel, +1);
+            if (!M.open) M.pad_suppress_mask |= b;
+        } else if (pressed & (1ull << PB_B)) {
+            f10_set_open_locked(0);
+            M.pad_suppress_mask |= b;
+        }
+    }
+
+    M.pad_prev_buttons = b;
+    int block_game = M.open || M.pad_suppress_mask != 0;
+    if (!M.open && M.pad_suppress_mask) {
+        M.pad_suppress_mask &= b;
+        s->buttons &= ~M.pad_suppress_mask;
+        block_game = 0;
+    }
+    pthread_mutex_unlock(&M.lock);
+    return block_game;
 }
 
 void menu_apply_window_requests(void *sdl_window) {
@@ -1251,9 +1373,9 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
         // Footer
         float fy = py + ph - ftr_h;
         f10d_rect(px, fy, pw, 1.0f, ar, ag, ab, 0.30f);
-        f10d_text("Q/E or Click: Switch Tab   Arrows: Change   Tab/F8: Turbo   F9: Mute   F12: Shot",
+        f10d_text("Q/E or L/R: Tab   D-Pad/Stick/Arrows: Move   A/Enter: Select   B/Esc: Close",
                   px + 14.0f * s, fy + 4.0f * s, pw - 28.0f * s, 18.0f * s, 11.8f * s, 0, 0.68f, 0.78f, 0.88f, 0.92f);
-        f10d_text("Game Keys: WASD/Arrows  A:Enter/K  B:Bksp/J  X/Y:X/Y  L/R:Q/E  +/-:P/O",
+        f10d_text("Menu: F10 or Start+Select (+/-)   Tab/F8: Turbo   F9: Mute   F12: Shot",
                   px + 14.0f * s, fy + 21.0f * s, pw - 28.0f * s, 18.0f * s, 11.5f * s, 0, 0.52f, 0.64f, 0.76f, 0.88f);
 
         // Glow border drawn last so all 4 edges stay crisp over header & tabs
