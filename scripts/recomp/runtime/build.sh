@@ -21,6 +21,19 @@ NVN_BACKEND=${NVN_BACKEND:-$([ "$(uname -s)" = Darwin ] && echo metal || echo no
 HAS_SUBSDK1=0
 [ ! -f "${BDSP_EXEFS_DIR:-work/exefs}/subsdk1" ] || HAS_SUBSDK1=1
 EXTRA="-DBDSP_HAS_SUBSDK1=$HAS_SUBSDK1"
+WRAP_FLAGS=()
+HAS_VC=0
+HAS_EXP=0
+if [ "$(uname -s)" = Linux ] && [ -f "$OBJ/main_main_00472_0.o" ] && nm "$OBJ/main_main_00472_0.o" 2>/dev/null | grep -F ' T f_7002390890' >/dev/null; then
+  HAS_VC=1
+  EXTRA="$EXTRA -DBDSP_HAS_VICTORY_CRY=1"
+  WRAP_FLAGS+=("-Wl,--wrap=f_7002390890")
+fi
+if [ "$(uname -s)" = Linux ] && [ -f "$OBJ/main_main_003b2_0.o" ] && nm "$OBJ/main_main_003b2_0.o" 2>/dev/null | grep -F ' T f_7001d91130' >/dev/null; then
+  HAS_EXP=1
+  EXTRA="$EXTRA -DBDSP_HAS_EXP_MULT=1"
+  WRAP_FLAGS+=("-Wl,--wrap=f_7001d91130")
+fi
 FW=""
 nvnobjs=()
 case "$NVN_BACKEND" in
@@ -56,6 +69,10 @@ if [ "$(cat "$RT/.subsdk1" 2>/dev/null || true)" != "$HAS_SUBSDK1" ]; then
   rm -f "$RT"/*.o
   echo "$HAS_SUBSDK1" > "$RT/.subsdk1"
 fi
+if [ "$(cat "$RT/.vc" 2>/dev/null || true)" != "${HAS_VC}:${HAS_EXP}" ]; then
+  rm -f "$RT/victory_cry.o" "$RT/exp_mult.o"
+  echo "${HAS_VC}:${HAS_EXP}" > "$RT/.vc"
+fi
 # Objects built for another deployment target are discarded (the file is empty or absent on non-macOS)
 if [ "$(cat "$RT/.target" 2>/dev/null || true)" != "${TARGET[*]-}" ]; then
   rm -f "$RT"/*.o
@@ -72,7 +89,7 @@ objs=()
 for f in "$SRC"/*.c; do
   o="$RT/$(basename "$f" .c).o"
   objs+=("$o")
-  if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ "$SRC/bdsp.h" -nt "$o" ] || [ "$SRC/guestmem.h" -nt "$o" ] || [ "$SRC/audio_output.h" -nt "$o" ] || { [ -n "${BDSP_APP:-}" ] && [ "$SRC/app/app.h" -nt "$o" ]; }; then
+  if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ "$SRC/bdsp.h" -nt "$o" ] || [ "$SRC/guestmem.h" -nt "$o" ] || [ "$SRC/audio_output.h" -nt "$o" ] || [ "$SRC/victory_cry.h" -nt "$o" ] || [ "$SRC/exp_mult.h" -nt "$o" ] || { [ -n "${BDSP_APP:-}" ] && [ "$SRC/app/app.h" -nt "$o" ]; }; then
     clang -O1 -g "$PATHMAP" -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function $INC $EXTRA ${TARGET[@]+"${TARGET[@]}"} "$@" -c "$f" -o "$o"
   fi
 done
@@ -92,7 +109,7 @@ fi
 objs+=(${nvnobjs[@]+"${nvnobjs[@]}"})
 newest=$(ls -t "${objs[@]}" | head -1)
 if [ ! -x "$OUT" ] || [ "$newest" -nt "$OUT" ] || [ -n "$(find "$OBJ" -name '*.o' -newer "$OUT" -print -quit)" ]; then
-  clang ${TARGET[@]+"${TARGET[@]}"} -o "$OUT" "${objs[@]}" "$OBJ"/*.o $FW
+  clang ${TARGET[@]+"${TARGET[@]}"} ${WRAP_FLAGS[@]+"${WRAP_FLAGS[@]}"} -o "$OUT" "${objs[@]}" "$OBJ"/*.o $FW
   echo "linked: $OUT"
 else
   echo "up to date: $OUT"
