@@ -72,6 +72,18 @@ export BDSP_HANDHELD="${BDSP_HANDHELD:-1}"
 # Disable 4x MSAA G-buffer by default on UHD 620 (cuts fillrate & bandwidth up to 4x; override with --msaa or F10 menu).
 export BDSP_NO_MSAA="${BDSP_NO_MSAA:-1}"
 
+# Rolling auto-backup of SaveData.bin on launch (only when changed; keeps latest 10 backups).
+SAVE_FILE="$ROOT/work/recomp/save/save_1/SaveData.bin"
+if [ -s "$SAVE_FILE" ]; then
+  BK_DIR="$ROOT/work/recomp/save/backups"
+  mkdir -p "$BK_DIR"
+  LATEST_BK="$(ls -1t "$BK_DIR"/SaveData-*.bin 2>/dev/null | head -n1 || true)"
+  if [ -z "$LATEST_BK" ] || ! cmp -s "$SAVE_FILE" "$LATEST_BK"; then
+    cp -f "$SAVE_FILE" "$BK_DIR/SaveData-$(date +%Y%m%d-%H%M%S).bin"
+    ls -1t "$BK_DIR"/SaveData-*.bin 2>/dev/null | tail -n +11 | xargs -r rm -f
+  fi
+fi
+
 # Frame rate cap (in-window hotkeys: F10=Settings Menu, F5=30, F6=60, F7=120; F1-F4=window sizes)
 export BDSP_FPS="${BDSP_FPS:-60}"
 

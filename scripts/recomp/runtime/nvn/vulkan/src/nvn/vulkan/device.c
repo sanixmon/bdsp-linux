@@ -631,7 +631,10 @@ static void present_body(NvnTexture *t) {
         static long win_shot = -1;
         if (win_shot < 0) win_shot = getenv("BDSP_WINDOW_SHOT") ? atol(getenv("BDSP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
-        vk_frame_end(shot ? "work/recomp/shots/window.png" : NULL);
+        extern int menu_take_screenshot_path(char *out, size_t cap) __attribute__((weak));
+        char user_shot[256] = "";
+        int have_user_shot = (!shot && menu_take_screenshot_path) ? menu_take_screenshot_path(user_shot, sizeof user_shot) : 0;
+        vk_frame_end(shot ? "work/recomp/shots/window.png" : have_user_shot ? user_shot : NULL);
         if (shot && getenv("BDSP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
     } else {
         renderer_submit();
@@ -924,6 +927,7 @@ int ui_run(void) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 16)) {
             if (e.type == SDL_EVENT_QUIT) {
+                vk_pipeline_cache_save();
                 LOG("window closed\n");
                 exit(0);
             }

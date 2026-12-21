@@ -1,5 +1,5 @@
-// In-game F10 overlay settings menu & lightweight Performance HUD for Vulkan builds (included by swkbd_overlay_vk.c).
-// Uses the existing Vulkan 2D pipeline, SDF focus frame, and stb_truetype Nintendo font atlas (zero extra dependencies).
+// In-game F10 overlay settings menu, Performance HUD, Turbo Fast-Forward, Toast notifications & F12 Screenshots
+// Included by swkbd_overlay_vk.c (reuses the Vulkan 2D pipeline, SDF focus frame, and stb_truetype Nintendo font atlas).
 #include <sys/stat.h>
 #include <time.h>
 
@@ -8,9 +8,11 @@
 extern volatile int g_bdsp_paused;
 extern volatile int g_bdsp_fps;
 extern void bdsp_set_fps(int fps);
+extern void vk_pipeline_cache_save(void);
 
 enum {
     F10_ROW_FPS = 0,
+    F10_ROW_TURBO_SPEED,
     F10_ROW_HUD,
     F10_ROW_WINMODE,
     F10_ROW_WINSIZE,
@@ -19,6 +21,8 @@ enum {
     F10_ROW_AUDIO,
     F10_ROW_VOLUME,
     F10_ROW_PAUSE,
+    F10_ROW_UNFOCUS,
+    F10_ROW_SHOT,
     F10_ROW_BACKUP,
     F10_ROW_RESUME,
     F10_ROW_QUIT,
@@ -33,24 +37,33 @@ static struct {
     int inited;
     int open;
     int selected;
+    int base_fps;       // normal FPS cap when Turbo is off (30/60/120/240)
+    int turbo_fps;      // 120 or 240
+    int turbo_hold;     // Tab held
+    int turbo_toggle;   // F8 toggled
     int hud;            // 0=Off, 1=Compact, 2=Detailed
     int fullscreen;     // 0=Windowed, 1=Fullscreen
     int size_idx;       // 0..3 into kF10WinSizes
     int handheld;       // 0=1080p Docked, 1=720p Handheld (saved for next launch)
     int no_msaa;        // 1=Off (Fast iGPU), 0=4x MSAA (saved for next launch)
     int pause_in_menu;  // 1=pause game while F10 menu is open
+    int pause_unfocus;  // 1=auto-pause & mute when window loses focus
+    int unfocused;      // current window focus state
     int volume_pct;     // 0..100 in steps of 10
     int muted;          // 0=On, 1=Muted
-    // pending window requests applied on the SDL main thread (menu_apply_window_requests)
+    // pending window/capture requests applied on main/present thread
     int req_fullscreen; // -1 none, 0/1 target
     int req_size_idx;   // -1 none, 0..3 target
+    int req_shot;       // 1=capture next clean frame via vk_frame_end
     int req_quit;
     // layout geometry in swapchain pixels for mouse hit-testing
     float win_scale_x, win_scale_y;
     float panel_x, panel_y, panel_w, panel_h;
     float row_y0, row_step;
-    // save backup status text
+    // status & toast notification
     char backup_status[48];
+    char toast_msg[96];
+    uint64_t toast_until_ns;
     // live perf telemetry
     uint64_t last_game_ns;
     uint64_t fps_win_ns;
@@ -64,11 +77,14 @@ static struct {
     pthread_t keepalive_th;
 } M = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
+    .base_fps = 60,
+    .turbo_fps = 240,
     .hud = 1,
     .size_idx = 1,
     .handheld = 1,
     .no_msaa = 1,
     .pause_in_menu = 1,
+    .pause_unfocus = 0,
     .volume_pct = 100,
     .req_fullscreen = -1,
     .req_size_idx = -1,
@@ -81,19 +97,38 @@ static const char *f10_cfg_path(void) {
     return (p && *p) ? p : "work/recomp/bdsp_menu.cfg";
 }
 
+static void f10_toast_locked(const char *msg) {
+    snprintf(M.toast_msg, sizeof M.toast_msg, "%s", msg);
+    M.toast_until_ns = SDL_GetTicksNS() + 2400000000ull;
+}
+
+static void f10_sync_pause_audio_locked(void) {
+    int want_pause = (M.open && M.pause_in_menu) || (M.unfocused && M.pause_unfocus);
+    g_bdsp_paused = want_pause;
+    int want_audio = !M.muted && !(M.unfocused && M.pause_unfocus);
+    audio_output_set_active(want_audio);
+}
+
+static void f10_apply_fps_locked(void) {
+    int target = (M.turbo_hold || M.turbo_toggle) ? M.turbo_fps : M.base_fps;
+    bdsp_set_fps(target);
+}
+
 static void f10_save_cfg_locked(void) {
     const char *path = f10_cfg_path();
     char tmp[512];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "fps=%d\n", (int)g_bdsp_fps);
+    fprintf(f, "fps=%d\n", M.base_fps);
+    fprintf(f, "turbo_fps=%d\n", M.turbo_fps);
     fprintf(f, "hud=%d\n", M.hud);
     fprintf(f, "fullscreen=%d\n", M.fullscreen);
     fprintf(f, "size_idx=%d\n", M.size_idx);
     fprintf(f, "handheld=%d\n", M.handheld);
     fprintf(f, "no_msaa=%d\n", M.no_msaa);
     fprintf(f, "pause_in_menu=%d\n", M.pause_in_menu);
+    fprintf(f, "pause_unfocus=%d\n", M.pause_unfocus);
     fprintf(f, "volume=%d\n", M.volume_pct);
     fprintf(f, "muted=%d\n", M.muted);
     if (fclose(f) == 0) rename(tmp, path);
@@ -102,6 +137,7 @@ static void f10_save_cfg_locked(void) {
 static void f10_load_cfg_locked(void) {
     if (M.inited) return;
     M.inited = 1;
+    M.base_fps = (int)g_bdsp_fps;
     snprintf(M.backup_status, sizeof M.backup_status, "[ CREATE BACKUP ]");
     const char *hh_env = getenv("BDSP_HANDHELD");
     if (hh_env && *hh_env) M.handheld = atoi(hh_env) != 0;
@@ -120,17 +156,19 @@ static void f10_load_cfg_locked(void) {
     while (fgets(line, sizeof line, f)) {
         int v = 0;
         if (sscanf(line, "fps=%d", &v) == 1) cfg_fps = v;
+        else if (sscanf(line, "turbo_fps=%d", &v) == 1 && (v == 120 || v == 240)) M.turbo_fps = v;
         else if (sscanf(line, "hud=%d", &v) == 1 && v >= 0 && v <= 2) M.hud = v;
         else if (sscanf(line, "fullscreen=%d", &v) == 1) { M.fullscreen = v != 0; M.req_fullscreen = M.fullscreen; }
         else if (sscanf(line, "size_idx=%d", &v) == 1 && v >= 0 && v < 4) M.size_idx = v;
         else if (sscanf(line, "handheld=%d", &v) == 1 && !hh_env) M.handheld = v != 0;
         else if (sscanf(line, "no_msaa=%d", &v) == 1 && !msaa_env) M.no_msaa = v != 0;
         else if (sscanf(line, "pause_in_menu=%d", &v) == 1) M.pause_in_menu = v != 0;
+        else if (sscanf(line, "pause_unfocus=%d", &v) == 1) M.pause_unfocus = v != 0;
         else if (sscanf(line, "volume=%d", &v) == 1 && v >= 0 && v <= 100) M.volume_pct = (v / 10) * 10;
         else if (sscanf(line, "muted=%d", &v) == 1) M.muted = v != 0;
     }
     fclose(f);
-    if (cfg_fps && !getenv("BDSP_FPS")) bdsp_set_fps(cfg_fps);
+    if (cfg_fps && !getenv("BDSP_FPS")) { M.base_fps = cfg_fps; f10_apply_fps_locked(); }
     audio_output_set_gain((float)M.volume_pct / 100.0f);
     if (M.muted) audio_output_set_active(0);
 }
@@ -140,6 +178,7 @@ static void f10_backup_save_locked(void) {
     FILE *in = fopen(src, "rb");
     if (!in) {
         snprintf(M.backup_status, sizeof M.backup_status, "NO SAVE YET");
+        f10_toast_locked("No SaveData.bin found yet");
         return;
     }
     mkdir("work/recomp/save", 0755);
@@ -154,6 +193,7 @@ static void f10_backup_save_locked(void) {
     if (!out) {
         fclose(in);
         snprintf(M.backup_status, sizeof M.backup_status, "WRITE FAILED");
+        f10_toast_locked("Save backup failed");
         return;
     }
     uint8_t buf[65536];
@@ -164,8 +204,13 @@ static void f10_backup_save_locked(void) {
     }
     if (ferror(in) || fclose(out) != 0) ok = 0;
     fclose(in);
-    if (ok) snprintf(M.backup_status, sizeof M.backup_status, "SAVED (%02d:%02d:%02d)", tm.tm_hour, tm.tm_min, tm.tm_sec);
-    else snprintf(M.backup_status, sizeof M.backup_status, "BACKUP FAILED");
+    if (ok) {
+        snprintf(M.backup_status, sizeof M.backup_status, "SAVED (%02d:%02d:%02d)", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        f10_toast_locked("Save backed up!");
+    } else {
+        snprintf(M.backup_status, sizeof M.backup_status, "BACKUP FAILED");
+        f10_toast_locked("Save backup failed");
+    }
 }
 
 static void *f10_keepalive_main(void *arg) {
@@ -190,30 +235,32 @@ static void *f10_keepalive_main(void *arg) {
 static void f10_set_open_locked(int open) {
     if (M.open == open) return;
     M.open = open;
-    if (open) {
-        if (M.pause_in_menu) g_bdsp_paused = 1;
-        if (!M.keepalive_running) {
-            M.keepalive_running = 1;
-            if (pthread_create(&M.keepalive_th, NULL, f10_keepalive_main, NULL) == 0)
-                pthread_detach(M.keepalive_th);
-            else
-                M.keepalive_running = 0;
-        }
-    } else {
-        g_bdsp_paused = 0;
+    f10_sync_pause_audio_locked();
+    if (open && !M.keepalive_running) {
+        M.keepalive_running = 1;
+        if (pthread_create(&M.keepalive_th, NULL, f10_keepalive_main, NULL) == 0)
+            pthread_detach(M.keepalive_th);
+        else
+            M.keepalive_running = 0;
     }
 }
 
 static void f10_step_row_locked(int row, int dir) {
     switch (row) {
     case F10_ROW_FPS: {
-        int cur = (int)g_bdsp_fps, idx = 1;
+        int cur = M.base_fps, idx = 1;
         for (int i = 0; i < 4; i++) if (kF10FpsVals[i] == cur) idx = i;
         idx = (idx + dir + 4) % 4;
-        bdsp_set_fps(kF10FpsVals[idx]);
+        M.base_fps = kF10FpsVals[idx];
+        f10_apply_fps_locked();
         f10_save_cfg_locked();
         break;
     }
+    case F10_ROW_TURBO_SPEED:
+        M.turbo_fps = (M.turbo_fps == 240) ? 120 : 240;
+        f10_apply_fps_locked();
+        f10_save_cfg_locked();
+        break;
     case F10_ROW_HUD:
         M.hud = (M.hud + dir + 3) % 3;
         f10_save_cfg_locked();
@@ -238,7 +285,7 @@ static void f10_step_row_locked(int row, int dir) {
         break;
     case F10_ROW_AUDIO:
         M.muted = !M.muted;
-        audio_output_set_active(!M.muted);
+        f10_sync_pause_audio_locked();
         f10_save_cfg_locked();
         break;
     case F10_ROW_VOLUME:
@@ -246,13 +293,22 @@ static void f10_step_row_locked(int row, int dir) {
         if (M.volume_pct < 0) M.volume_pct = 0;
         if (M.volume_pct > 100) M.volume_pct = 100;
         audio_output_set_gain((float)M.volume_pct / 100.0f);
-        if (M.volume_pct > 0 && M.muted) { M.muted = 0; audio_output_set_active(1); }
+        if (M.volume_pct > 0 && M.muted) { M.muted = 0; f10_sync_pause_audio_locked(); }
         f10_save_cfg_locked();
         break;
     case F10_ROW_PAUSE:
         M.pause_in_menu = !M.pause_in_menu;
-        if (M.open) g_bdsp_paused = M.pause_in_menu;
+        f10_sync_pause_audio_locked();
         f10_save_cfg_locked();
+        break;
+    case F10_ROW_UNFOCUS:
+        M.pause_unfocus = !M.pause_unfocus;
+        f10_sync_pause_audio_locked();
+        f10_save_cfg_locked();
+        break;
+    case F10_ROW_SHOT:
+        f10_set_open_locked(0);
+        M.req_shot = 1;
         break;
     case F10_ROW_BACKUP:
         f10_backup_save_locked();
@@ -267,6 +323,26 @@ static void f10_step_row_locked(int row, int dir) {
     }
 }
 
+int menu_take_screenshot_path(char *out, size_t cap) {
+    pthread_mutex_lock(&M.lock);
+    if (!M.req_shot) {
+        pthread_mutex_unlock(&M.lock);
+        return 0;
+    }
+    M.req_shot = 0;
+    mkdir("work/recomp/shots", 0755);
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    snprintf(out, cap, "work/recomp/shots/bdsp-%04d%02d%02d-%02d%02d%02d.png",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    char msg[96];
+    snprintf(msg, sizeof msg, "Screenshot saved: bdsp-%02d%02d%02d.png", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    f10_toast_locked(msg);
+    pthread_mutex_unlock(&M.lock);
+    return 1;
+}
+
 bool menu_is_open(void) {
     pthread_mutex_lock(&M.lock);
     int o = M.open;
@@ -279,11 +355,72 @@ bool menu_handle_event(const SDL_Event *e) {
     pthread_mutex_lock(&M.lock);
     f10_load_cfg_locked();
 
-    // Toggle F10 anytime
-    if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && e->key.key == SDLK_F10) {
-        f10_set_open_locked(!M.open);
+    // Window focus events for optional Pause on Unfocus
+    if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST || e->type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        M.unfocused = (e->type == SDL_EVENT_WINDOW_FOCUS_LOST) ? 1 : 0;
+        if (M.unfocused) { M.turbo_hold = 0; f10_apply_fps_locked(); }
+        f10_sync_pause_audio_locked();
         pthread_mutex_unlock(&M.lock);
-        return true;
+        return false;
+    }
+
+    // Global QoL hotkeys when menu is closed or open
+    if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) {
+        SDL_Keycode k = e->key.key;
+        if (k == SDLK_F10) {
+            f10_set_open_locked(!M.open);
+            pthread_mutex_unlock(&M.lock);
+            return true;
+        }
+        if (!M.open) {
+            if (k == SDLK_TAB) {
+                M.turbo_hold = 1;
+                f10_apply_fps_locked();
+                pthread_mutex_unlock(&M.lock);
+                return true;
+            }
+            if (k == SDLK_F8) {
+                M.turbo_toggle = !M.turbo_toggle;
+                f10_apply_fps_locked();
+                char msg[96];
+                if (M.turbo_toggle) snprintf(msg, sizeof msg, "Turbo Fast-Forward: ON (%d FPS)", M.turbo_fps);
+                else snprintf(msg, sizeof msg, "Turbo Fast-Forward: OFF (%d FPS)", M.base_fps);
+                f10_toast_locked(msg);
+                pthread_mutex_unlock(&M.lock);
+                return true;
+            }
+            if (k == SDLK_F9) {
+                M.muted = !M.muted;
+                f10_sync_pause_audio_locked();
+                f10_save_cfg_locked();
+                f10_toast_locked(M.muted ? "Audio: Muted" : "Audio: On");
+                pthread_mutex_unlock(&M.lock);
+                return true;
+            }
+            if (k == SDLK_F12) {
+                M.req_shot = 1;
+                pthread_mutex_unlock(&M.lock);
+                return true;
+            }
+            if (k == SDLK_F5 || k == SDLK_F6 || k == SDLK_F7) {
+                M.base_fps = (k == SDLK_F5) ? 30 : (k == SDLK_F6) ? 60 : 120;
+                M.turbo_toggle = 0;
+                f10_apply_fps_locked();
+                f10_save_cfg_locked();
+                char msg[64];
+                snprintf(msg, sizeof msg, "Frame Rate: %d FPS", M.base_fps);
+                f10_toast_locked(msg);
+                pthread_mutex_unlock(&M.lock);
+                return true;
+            }
+        }
+    } else if (e->type == SDL_EVENT_KEY_UP && e->key.key == SDLK_TAB) {
+        if (M.turbo_hold) {
+            M.turbo_hold = 0;
+            f10_apply_fps_locked();
+            pthread_mutex_unlock(&M.lock);
+            return true;
+        }
     }
 
     if (!M.open) {
@@ -304,10 +441,10 @@ bool menu_handle_event(const SDL_Event *e) {
             M.selected = (M.selected + 1) % F10_ROW_COUNT;
             consumed = true;
         } else if (k == SDLK_LEFT || k == SDLK_A) {
-            if (M.selected < F10_ROW_BACKUP) f10_step_row_locked(M.selected, -1);
+            if (M.selected < F10_ROW_SHOT) f10_step_row_locked(M.selected, -1);
             consumed = true;
         } else if (k == SDLK_RIGHT || k == SDLK_D) {
-            if (M.selected < F10_ROW_BACKUP) f10_step_row_locked(M.selected, +1);
+            if (M.selected < F10_ROW_SHOT) f10_step_row_locked(M.selected, +1);
             consumed = true;
         } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE || k == SDLK_K) {
             f10_step_row_locked(M.selected, +1);
@@ -316,7 +453,7 @@ bool menu_handle_event(const SDL_Event *e) {
             f10_set_open_locked(0);
             consumed = true;
         } else {
-            consumed = true; // block all other keys from reaching game while menu is open
+            consumed = true;
         }
     } else if (e->type == SDL_EVENT_KEY_UP) {
         consumed = true;
@@ -335,8 +472,8 @@ bool menu_handle_event(const SDL_Event *e) {
             int r = (int)((my - M.row_y0) / M.row_step);
             if (r >= 0 && r < F10_ROW_COUNT) {
                 M.selected = r;
-                int dir = (mx < M.panel_x + M.panel_w * 0.72f && r < F10_ROW_BACKUP) ? -1 : +1;
-                if (r >= F10_ROW_BACKUP) dir = +1;
+                int dir = (mx < M.panel_x + M.panel_w * 0.72f && r < F10_ROW_SHOT) ? -1 : +1;
+                if (r >= F10_ROW_SHOT) dir = +1;
                 f10_step_row_locked(r, dir);
             }
         }
@@ -345,12 +482,10 @@ bool menu_handle_event(const SDL_Event *e) {
         int b = e->gbutton.button;
         if (b == SDL_GAMEPAD_BUTTON_DPAD_UP) M.selected = (M.selected + F10_ROW_COUNT - 1) % F10_ROW_COUNT;
         else if (b == SDL_GAMEPAD_BUTTON_DPAD_DOWN) M.selected = (M.selected + 1) % F10_ROW_COUNT;
-        else if (b == SDL_GAMEPAD_BUTTON_DPAD_LEFT && M.selected < F10_ROW_BACKUP) f10_step_row_locked(M.selected, -1);
-        else if (b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT && M.selected < F10_ROW_BACKUP) f10_step_row_locked(M.selected, +1);
-        else if (b == SDL_GAMEPAD_BUTTON_EAST || b == SDL_GAMEPAD_BUTTON_SOUTH) {
-            if (b == SDL_GAMEPAD_BUTTON_SOUTH) f10_step_row_locked(M.selected, +1);
-            else f10_set_open_locked(0);
-        }
+        else if (b == SDL_GAMEPAD_BUTTON_DPAD_LEFT && M.selected < F10_ROW_SHOT) f10_step_row_locked(M.selected, -1);
+        else if (b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT && M.selected < F10_ROW_SHOT) f10_step_row_locked(M.selected, +1);
+        else if (b == SDL_GAMEPAD_BUTTON_SOUTH) f10_step_row_locked(M.selected, +1);
+        else if (b == SDL_GAMEPAD_BUTTON_EAST) f10_set_open_locked(0);
         consumed = true;
     }
     pthread_mutex_unlock(&M.lock);
@@ -364,6 +499,7 @@ void menu_apply_window_requests(void *sdl_window) {
     if (M.req_quit) {
         M.req_quit = 0;
         pthread_mutex_unlock(&M.lock);
+        vk_pipeline_cache_save();
         exit(0);
     }
     if (win && (uintptr_t)win > 1) {
@@ -392,7 +528,7 @@ void menu_apply_window_requests(void *sdl_window) {
     pthread_mutex_unlock(&M.lock);
 }
 
-// ---- lightweight immediate-mode 2D draw list for F10 menu & Perf HUD
+// ---- lightweight immediate-mode 2D draw list for F10 menu, Perf HUD & Toasts
 typedef struct {
     SwkbdVtx *v;
     int nv, cap;
@@ -457,13 +593,12 @@ static void f10d_frame(float x, float y, float w, float h, float rad, float r, f
     g_f10d.d[idx].b[0] = r; g_f10d.d[idx].b[1] = g; g_f10d.d[idx].b[2] = b; g_f10d.d[idx].b[3] = a;
 }
 
-// align: 0=center, 1=left, 2=right
 static void f10d_text(const char *str, float x, float y, float w, float h, float px, int align, float r, float g, float b, float a) {
     if (!str || !*str || g_f10d.nd >= 512) return;
     LytItem it = {0};
     it.str = str;
     it.font_size[0] = px;
-    it.origin = (uint8_t)(align & 3); // vertical center (oy=0)
+    it.origin = (uint8_t)(align & 3);
     float X[4] = {x, x + w, x, x + w};
     float Y[4] = {y, y, y + h, y + h};
     SwkbdGlyph gl[128];
@@ -542,12 +677,16 @@ static void f10_ensure_resources(void) {
 
 static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     if (!w || !h) return;
+    uint64_t now_ns = SDL_GetTicksNS();
     pthread_mutex_lock(&M.lock);
     f10_load_cfg_locked();
     f10_sample_perf_locked();
     int open = M.open;
     int hud = M.hud;
     int sel = M.selected;
+    int base_fps = M.base_fps;
+    int turbo_fps = M.turbo_fps;
+    int turbo_on = M.turbo_hold || M.turbo_toggle;
     int fps_cap = (int)g_bdsp_fps;
     int fs = M.fullscreen;
     int sz_idx = M.size_idx;
@@ -556,12 +695,20 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     int muted = M.muted;
     int vol = M.volume_pct;
     int pause_opt = M.pause_in_menu;
+    int unfocus_opt = M.pause_unfocus;
     float cur_fps = M.cur_fps, cur_ms = M.cur_ms, cur_rss = M.cur_rss_mb;
-    char bk[48];
+    char bk[48], toast[96];
     snprintf(bk, sizeof bk, "%s", M.backup_status);
+    float toast_alpha = 0.0f;
+    toast[0] = 0;
+    if (M.toast_msg[0] && now_ns < M.toast_until_ns) {
+        snprintf(toast, sizeof toast, "%s", M.toast_msg);
+        uint64_t rem = M.toast_until_ns - now_ns;
+        toast_alpha = rem < 400000000ull ? (float)rem / 400000000.0f : 1.0f;
+    }
     pthread_mutex_unlock(&M.lock);
 
-    if (!open && hud == 0) return;
+    if (!open && hud == 0 && !turbo_on && toast_alpha <= 0.0f) return;
     if (!pipelines()) return;
     f10_ensure_resources();
     if (!V.white.view) return;
@@ -574,33 +721,56 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
     swkbd_text_frame_begin();
     f10d_reset();
 
-    // ---- Performance HUD (top-left pill)
-    if (hud > 0 && !open) {
-        char buf[128];
-        if (hud == 1)
-            snprintf(buf, sizeof buf, "%.1f FPS  |  %.1f ms  |  %.1f GB", cur_fps, cur_ms, cur_rss / 1024.0f);
-        else
-            snprintf(buf, sizeof buf, "%.1f FPS (%d)  |  %.1f ms  |  %.1f GB  |  %s  |  [F10]",
-                     cur_fps, fps_cap, cur_ms, cur_rss / 1024.0f, hh ? "720p HH" : "1080p Dock");
-        float fpx = 16.0f * s;
-        float tw = swkbd_text_measure(buf, fpx, 0);
-        float px = 12.0f * s, py = 12.0f * s, pw = tw + 24.0f * s, ph = 30.0f * s;
-        f10d_rect(px, py, pw, ph, 0.04f, 0.07f, 0.12f, 0.74f);
-        f10d_rect(px, py, 3.0f * s, ph, 0.22f, 0.74f, 0.97f, 0.95f);
-        f10d_text(buf, px + 12.0f * s, py, pw - 20.0f * s, ph, fpx, 1, 0.92f, 0.96f, 1.0f, 0.98f);
+    // ---- Performance HUD & Turbo Badge (top-left pill)
+    if ((hud > 0 || turbo_on) && !open) {
+        float px = 12.0f * s, py = 12.0f * s, ph = 30.0f * s;
+        if (hud > 0) {
+            char buf[160];
+            if (hud == 1)
+                snprintf(buf, sizeof buf, "%.1f FPS  |  %.1f ms  |  %.1f GB", cur_fps, cur_ms, cur_rss / 1024.0f);
+            else
+                snprintf(buf, sizeof buf, "%.1f FPS (%d)  |  %.1f ms  |  %.1f GB  |  %s  |  [F10]",
+                         cur_fps, fps_cap, cur_ms, cur_rss / 1024.0f, hh ? "720p HH" : "1080p Dock");
+            float fpx = 16.0f * s;
+            float tw = swkbd_text_measure(buf, fpx, 0);
+            float pw = tw + 24.0f * s;
+            f10d_rect(px, py, pw, ph, 0.04f, 0.07f, 0.12f, 0.76f);
+            f10d_rect(px, py, 3.0f * s, ph, 0.22f, 0.74f, 0.97f, 0.95f);
+            f10d_text(buf, px + 12.0f * s, py, pw - 20.0f * s, ph, fpx, 1, 0.92f, 0.96f, 1.0f, 0.98f);
+            px += pw + 8.0f * s;
+        }
+        if (turbo_on) {
+            const char *tb = ">> TURBO";
+            float fpx = 15.0f * s;
+            float tw = swkbd_text_measure(tb, fpx, 0) + 22.0f * s;
+            f10d_rect(px, py, tw, ph, 0.28f, 0.16f, 0.02f, 0.88f);
+            f10d_rect(px, py, 3.0f * s, ph, 0.98f, 0.75f, 0.14f, 1.0f);
+            f10d_text(tb, px + 10.0f * s, py, tw - 16.0f * s, ph, fpx, 1, 1.0f, 0.86f, 0.35f, 1.0f);
+        }
+    }
+
+    // ---- Floating Toast Notification (bottom-right)
+    if (toast_alpha > 0.0f && toast[0]) {
+        float fpx = 15.0f * s;
+        float tw = swkbd_text_measure(toast, fpx, 0) + 28.0f * s;
+        float th = 34.0f * s;
+        float tx = (float)w - tw - 16.0f * s;
+        float ty = (float)h - th - 16.0f * s;
+        f10d_rect(tx, ty, tw, th, 0.05f, 0.09f, 0.15f, 0.86f * toast_alpha);
+        f10d_rect(tx, ty, 3.0f * s, th, 0.22f, 0.80f, 1.0f, toast_alpha);
+        f10d_text(toast, tx + 14.0f * s, ty, tw - 22.0f * s, th, fpx, 1, 0.94f, 0.98f, 1.0f, toast_alpha);
     }
 
     // ---- F10 Settings Overlay Panel
     if (open) {
-        // Dimmed backdrop
         f10d_rect(0, 0, (float)w, (float)h, 0.02f, 0.04f, 0.08f, 0.62f);
 
-        float pw = 560.0f * s;
+        float pw = 580.0f * s;
         if (pw > (float)w * 0.92f) pw = (float)w * 0.92f;
-        float row_h = 38.0f * s;
-        float hdr_h = 74.0f * s;
+        float row_h = 32.0f * s;
+        float hdr_h = 68.0f * s;
         float ftr_h = 46.0f * s;
-        float pad_y = 10.0f * s;
+        float pad_y = 8.0f * s;
         float ph = hdr_h + pad_y + F10_ROW_COUNT * row_h + pad_y + ftr_h;
         if (ph > (float)h * 0.94f) {
             float k = ((float)h * 0.94f) / ph;
@@ -615,34 +785,37 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
         M.row_y0 = row_y0; M.row_step = row_h;
         pthread_mutex_unlock(&M.lock);
 
-        // Panel background
         f10d_rect(px, py, pw, ph, 0.06f, 0.09f, 0.14f, 0.94f);
 
         // Header
         f10d_rect(px, py, pw, hdr_h, 0.08f, 0.13f, 0.20f, 0.96f);
         f10d_rect(px, py + hdr_h - 2.0f, pw, 2.0f, 0.22f, 0.74f, 0.97f, 0.65f);
-        f10d_text("POKEMON BRILLIANT DIAMOND  -  MENU [F10]", px + 22.0f * s, py + 8.0f * s, pw - 44.0f * s, 30.0f * s, 20.0f * s, 1, 0.95f, 0.98f, 1.0f, 1.0f);
-        char stats[128];
-        snprintf(stats, sizeof stats, "%.1f FPS  |  %.1f ms  |  RAM %.2f GB  |  %s",
-                 cur_fps, cur_ms, cur_rss / 1024.0f, hh ? "720p Handheld" : "1080p Docked");
-        f10d_text(stats, px + 22.0f * s, py + 38.0f * s, pw - 44.0f * s, 26.0f * s, 14.0f * s, 1, 0.55f, 0.82f, 0.98f, 0.95f);
+        f10d_text("POKEMON BRILLIANT DIAMOND  -  MENU [F10]", px + 22.0f * s, py + 7.0f * s, pw - 44.0f * s, 28.0f * s, 19.0f * s, 1, 0.95f, 0.98f, 1.0f, 1.0f);
+        char stats[160];
+        snprintf(stats, sizeof stats, "%.1f FPS  |  %.1f ms  |  RAM %.2f GB  |  %s%s",
+                 cur_fps, cur_ms, cur_rss / 1024.0f, hh ? "720p HH" : "1080p Dock", no_msaa ? "  |  No MSAA" : "  |  4x MSAA");
+        f10d_text(stats, px + 22.0f * s, py + 36.0f * s, pw - 44.0f * s, 24.0f * s, 13.5f * s, 1, 0.55f, 0.82f, 0.98f, 0.95f);
 
         static const char *const kLabels[F10_ROW_COUNT] = {
             "Frame Rate Cap",
+            "Turbo Speed (Tab / F8)",
             "Performance HUD",
             "Window Mode",
             "Window Size",
             "Render Profile (Restart)",
             "MSAA 4x (Restart)",
-            "Audio Output",
+            "Audio Output (F9)",
             "Master Volume",
             "Pause While Menu Open",
+            "Pause on Focus Loss",
+            "Take Screenshot (F12)",
             "Backup Save Now",
             "Resume Game",
             "Quit Game",
         };
         char vals[F10_ROW_COUNT][48];
-        snprintf(vals[F10_ROW_FPS], 48, fps_cap == 240 ? "< 240 FPS (Fast) >" : "< %d FPS >", fps_cap);
+        snprintf(vals[F10_ROW_FPS], 48, base_fps == 240 ? "< 240 FPS (Fast) >" : "< %d FPS >", base_fps);
+        snprintf(vals[F10_ROW_TURBO_SPEED], 48, "< %d FPS >", turbo_fps);
         snprintf(vals[F10_ROW_HUD], 48, "< %s >", hud == 0 ? "Off" : hud == 1 ? "Compact" : "Detailed");
         snprintf(vals[F10_ROW_WINMODE], 48, "< %s >", fs ? "Fullscreen" : "Windowed");
         snprintf(vals[F10_ROW_WINSIZE], 48, "< %dx%d >", kF10WinSizes[sz_idx][0], kF10WinSizes[sz_idx][1]);
@@ -651,6 +824,8 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
         snprintf(vals[F10_ROW_AUDIO], 48, "< %s >", muted ? "Muted" : "On");
         snprintf(vals[F10_ROW_VOLUME], 48, "< %d%% >", vol);
         snprintf(vals[F10_ROW_PAUSE], 48, "< %s >", pause_opt ? "On" : "Off");
+        snprintf(vals[F10_ROW_UNFOCUS], 48, "< %s >", unfocus_opt ? "On" : "Off");
+        snprintf(vals[F10_ROW_SHOT], 48, "[ CAPTURE PNG ]");
         snprintf(vals[F10_ROW_BACKUP], 48, "%s", bk);
         snprintf(vals[F10_ROW_RESUME], 48, "[ F10 / ESC ]");
         snprintf(vals[F10_ROW_QUIT], 48, "[ EXIT ]");
@@ -658,10 +833,10 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
         for (int i = 0; i < F10_ROW_COUNT; i++) {
             float ry = row_y0 + i * row_h;
             if (i == sel) {
-                f10d_rect(px + 10.0f * s, ry + 2.0f * s, pw - 20.0f * s, row_h - 4.0f * s, 0.14f, 0.34f, 0.50f, 0.82f);
-                f10d_rect(px + 10.0f * s, ry + 2.0f * s, 4.0f * s, row_h - 4.0f * s, 0.22f, 0.80f, 1.0f, 1.0f);
+                f10d_rect(px + 10.0f * s, ry + 1.5f * s, pw - 20.0f * s, row_h - 3.0f * s, 0.14f, 0.34f, 0.50f, 0.82f);
+                f10d_rect(px + 10.0f * s, ry + 1.5f * s, 4.0f * s, row_h - 3.0f * s, 0.22f, 0.80f, 1.0f, 1.0f);
             } else if (i % 2 == 1) {
-                f10d_rect(px + 10.0f * s, ry + 2.0f * s, pw - 20.0f * s, row_h - 4.0f * s, 0.08f, 0.12f, 0.18f, 0.45f);
+                f10d_rect(px + 10.0f * s, ry + 1.5f * s, pw - 20.0f * s, row_h - 3.0f * s, 0.08f, 0.12f, 0.18f, 0.45f);
             }
             float lr = (i == F10_ROW_QUIT) ? 1.0f : 0.90f;
             float lg = (i == F10_ROW_QUIT) ? 0.45f : (i == sel ? 0.98f : 0.92f);
@@ -670,17 +845,17 @@ static void f10_render(VkCommandBuffer cb, uint32_t w, uint32_t h) {
             float vg = (i == sel) ? 0.92f : 0.82f;
             float vb = (i == sel) ? 1.0f : 0.92f;
             if (i == F10_ROW_QUIT) { vr = 1.0f; vg = 0.55f; vb = 0.55f; }
-            f10d_text(kLabels[i], px + 24.0f * s, ry, pw * 0.54f, row_h, 16.0f * s, 1, lr, lg, lb, 1.0f);
-            f10d_text(vals[i], px + pw * 0.54f, ry, pw * 0.46f - 24.0f * s, row_h, 16.0f * s, 2, vr, vg, vb, 1.0f);
+            f10d_text(kLabels[i], px + 24.0f * s, ry, pw * 0.54f, row_h, 15.0f * s, 1, lr, lg, lb, 1.0f);
+            f10d_text(vals[i], px + pw * 0.54f, ry, pw * 0.46f - 24.0f * s, row_h, 15.0f * s, 2, vr, vg, vb, 1.0f);
         }
 
         // Footer
         float fy = py + ph - ftr_h;
         f10d_rect(px, fy, pw, 1.0f, 0.22f, 0.74f, 0.97f, 0.30f);
-        f10d_text("Arrows/WASD: Move & Change   Enter/Click: Select   F10/Esc: Close",
-                  px + 16.0f * s, fy + 4.0f * s, pw - 32.0f * s, 19.0f * s, 12.5f * s, 0, 0.68f, 0.78f, 0.88f, 0.92f);
+        f10d_text("Hotkeys: Tab/F8 Turbo  F5-F7 FPS  F9 Mute  F10 Menu  F11 Fullscreen  F12 Shot",
+                  px + 14.0f * s, fy + 4.0f * s, pw - 28.0f * s, 18.0f * s, 12.0f * s, 0, 0.68f, 0.78f, 0.88f, 0.92f);
         f10d_text("Game Keys: WASD/Arrows  A:Enter/K  B:Bksp/J  X/Y:X/Y  L/R:Q/E  +/-:P/O",
-                  px + 16.0f * s, fy + 22.0f * s, pw - 32.0f * s, 19.0f * s, 12.0f * s, 0, 0.52f, 0.64f, 0.76f, 0.88f);
+                  px + 14.0f * s, fy + 22.0f * s, pw - 28.0f * s, 18.0f * s, 11.5f * s, 0, 0.52f, 0.64f, 0.76f, 0.88f);
 
         // Diamond glow border drawn last so all 4 edges stay crisp over the header
         f10d_frame(px, py, pw, ph, 10.0f * s, 0.22f, 0.74f, 0.97f, 0.85f);
