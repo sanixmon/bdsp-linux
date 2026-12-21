@@ -15,3 +15,6 @@ void audio_output_write(AudioOutput *out, const void *pcm, size_t bytes);
 void audio_output_close(AudioOutput *out);
 // App-wide suspension; unlike guest Stop, this preserves the requested playback state.
 void audio_output_set_active(int active);
+int audio_output_is_active(void);
+void audio_output_set_gain(float gain);
+float audio_output_get_gain(void);

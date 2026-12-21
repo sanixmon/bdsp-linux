@@ -309,8 +309,6 @@ static void release(void) {
     blur_drop();
     for (int i = 0; i < V.ncache; i++) img_free(&V.cache[i].t);
     V.ncache = 0;
-    img_free(&V.white); img_free(&V.atlas);
-    swkbd_text_close();
     swkbd_draw_free(&V.batch);
 }
 
@@ -340,6 +338,8 @@ static void preview_check(void) {
     swkbd_ui_open(&p, cb, NULL);
 }
 
+#include "f10_menu_vk.inc"
+
 void menu_render(void *cmd, uint32_t w, uint32_t h) {
     static int once;
     if (!once) {   // first frame: the keyboard can be drawn when a text font is there (the firmware's, else a system font for the simple keyboard)
@@ -351,11 +351,12 @@ void menu_render(void *cmd, uint32_t w, uint32_t h) {
     int active = swkbd_ui_visible();
     if (active != V.was_active) {
         V.was_active = active;
-        if (!active) { release(); return; }
+        if (!active) { release(); f10_render((VkCommandBuffer)cmd, w, h); return; }
         swkbd_text_open(swkbd_ui_root());
         swkbd_ui_set_measure(swkbd_text_measure_px);
     }
-    if (!active || !w || !h) return;
+    if (!active) { f10_render((VkCommandBuffer)cmd, w, h); return; }
+    if (!w || !h) return;
     VkCommandBuffer cb = (VkCommandBuffer)cmd;
     if (!pipelines()) return;
     uint64_t now = SDL_GetTicksNS();

@@ -18,9 +18,9 @@ static uint32_t new_event_handle(KEvent **out) {
 // ---- Vsync event without a display (the guest waits for this event before it starts a frame)
 static KEvent *g_vsync;
 volatile int g_bdsp_paused;   // set by the app shell (pause, focus loss): the vsync event stays off, the game waits
-volatile int g_bdsp_fps = 60; // frame rate: 30, 60 or 120 (app setting, see bdsp_set_fps)
+volatile int g_bdsp_fps = 60; // frame rate: 30, 60, 120 or 240 (app setting, see bdsp_set_fps)
 void bdsp_set_fps(int fps) {
-    if (fps == 30 || fps == 60 || fps == 120) g_bdsp_fps = fps;
+    if (fps == 30 || fps == 60 || fps == 120 || fps == 240) g_bdsp_fps = fps;
 }
 // Absolute target times instead of a relative nanosleep: otherwise the clock drifts to ~20 ms (≈50 Hz) and the game stays at 50 fps.
 uint64_t g_vsync_ticks;   // hang diagnosis: number of vsync events; BDSP_VSYNC_LOG=1 prints it every 2 s (is the clock still alive when the guest no longer progresses?)
@@ -101,8 +101,9 @@ static void vi_display_service(Service *s, IpcReq *req, IpcResp *resp) {
             memset(d, 0, 0x60);
             strcpy((char *)d, "Default");
             *(uint64_t *)(d + 0x48) = 1;
-            *(uint64_t *)(d + 0x50) = 1920;
-            *(uint64_t *)(d + 0x58) = 1080;
+            int hh = getenv("BDSP_HANDHELD") && atoi(getenv("BDSP_HANDHELD"));
+            *(uint64_t *)(d + 0x50) = hh ? 1280 : 1920;
+            *(uint64_t *)(d + 0x58) = hh ? 720 : 1080;
         }
         OUT(int64_t, 0) = 1;
         resp_size(resp, 8);
@@ -110,7 +111,11 @@ static void vi_display_service(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 1010: case 1011: OUT(uint64_t, 0) = 1; resp_size(resp, 8); break;   // OpenDisplay/OpenDefaultDisplay -> Anzeigen-Id
     case 1020: case 1101: break;                                             // CloseDisplay, SetDisplayEnabled
-    case 1102: OUT(int64_t, 0) = 1920; OUT(int64_t, 8) = 1080; resp_size(resp, 16); break;  // GetDisplayResolution
+    case 1102: {
+        int hh = getenv("BDSP_HANDHELD") && atoi(getenv("BDSP_HANDHELD"));
+        OUT(int64_t, 0) = hh ? 1280 : 1920; OUT(int64_t, 8) = hh ? 720 : 1080; resp_size(resp, 16);
+        break;  // GetDisplayResolution
+    }
     case 2020: case 2030: {  // OpenLayer / CreateStrayLayer -> layer ID and size of the native window parcel (B buffer)
         IpcBuf *b = out_buf(req, 0);
         if (b && b->size) memset(G2H(b->addr), 0, b->size < 0x400 ? b->size : 0x400);

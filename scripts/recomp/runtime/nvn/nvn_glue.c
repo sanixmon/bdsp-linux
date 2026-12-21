@@ -414,10 +414,11 @@ static void npad_fill(uint8_t *s) {
 #endif
     memset(s, 0, 0x28);
     *(int64_t *)s = ++pad_sampling;
-    uint64_t b = buttons_now();
+    extern bool menu_is_open(void);
+    uint64_t b = menu_is_open() ? 0 : buttons_now();
     *(uint64_t *)(s + 8) = b;
-    PadState cur;
-    input_current(&cur);
+    PadState cur = {0};
+    if (!menu_is_open()) input_current(&cur);
     for (int i = 0; i < 4; i++) *(int32_t *)(s + 16 + 4 * i) = cur.stick[i];
     *(uint32_t *)(s + 32) = 1;
     static uint64_t last;
@@ -459,7 +460,7 @@ void rt_window_icon(void *w) { (void)w; }
 int rt_reboot_requested(void) { return 0; }
 bool input_user_blocked(const void *e) { (void)e; return false; }
 __attribute__((weak)) bool menu_handle_event(const void *e) { (void)e; return false; }   // app shell: runtime/app/app_ui.m
-bool menu_is_open(void) { return false; }
+__attribute__((weak)) bool menu_is_open(void) { return false; }
 __attribute__((weak)) void menu_apply_window_requests(void *w) { (void)w; }
 void menu_test_open(void) {}
 #if defined(__APPLE__)

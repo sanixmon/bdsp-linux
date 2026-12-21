@@ -1,6 +1,22 @@
 German version: [README.de.md](README.de.md).
 
-# strahlender-xnu
+# Pokémon Brilliant Diamond for Linux x86_64 (`bdsp-linux`)
+
+A Linux x86_64-focused fork of [Veemyu/strahlender-xnu](https://github.com/Veemyu/strahlender-xnu) — a native ahead-of-time static recompilation of **Pokémon Brilliant Diamond (Nintendo Switch)** with a Vulkan renderer, SDL3/Qt 6 frontends, and Switch Horizon OS keyboard support.
+
+### Linux Desktop Additions in this Fork
+- **Linux Compat Fix (`scripts/recomp/linux/compat/mach/mach.h`):** Added `TASK_VM_INFO` / `task_vm_info_data_t` support backed by `/proc/self/statm` so `kernel.c` builds cleanly on Linux.
+- **Native Vulkan F10 Overlay Menu & Performance HUD (`scripts/recomp/runtime/nvn/vulkan/f10_menu_vk.inc`):**
+  - Press **`F10`** in-game (keyboard, mouse, or gamepad) for live **Frame Rate Cap** (`30`/`60`/`120`/`240 FPS`), built-in **Performance HUD** (`Off`/`Compact`/`Detailed` showing FPS, frametime ms, and RAM), **Window Mode/Size**, **Render Profile** (`720p Handheld` / `1080p Docked`), live **Audio Mute & Master Volume**, **Pause in Menu**, and **1-click Save Backup** (`work/recomp/save/backups/`).
+  - Settings persist in `work/recomp/bdsp_menu.cfg` and use the existing Vulkan 2D pipeline + Nintendo `stb_truetype` font atlas (zero extra dependencies).
+- **Handheld 720p Mode (`BDSP_HANDHELD=1` in `services.c` & `services_gfx.c`):** Reports Switch Handheld mode (`1280x720`) to Unity, cutting GPU fillrate load by 2.25× on integrated GPUs (including v1.0.0 dumps).
+- **Intel Gen9 / Unified-Memory Launcher (`play-bd.sh`):**
+  - Clips the NVN memory window via `BDSP_NVN_MEM_BASE=7200000000` (`3277 MiB < 4 GiB maxStorageBufferRange`) to fix black screen and compute-skinning vertex explosions on Intel UHD Graphics while saving ~1.8 GiB RAM.
+  - Disables discrete-GPU PCIe bounce copies (`BDSP_VK_GMEM_FAST=0`) for unified-memory iGPUs and auto-loads extracted Switch keyboard firmware (`BDSP_FIRMWARE_DATA`).
+
+---
+
+# strahlender-xnu (Upstream README)
 
 Pokémon Brilliant Diamond as a native app on iPad, iPhone, Mac, Linux and Windows. You bring your own legally obtained copy of the game and your own keys. The installer turns them into an app on your device.
 

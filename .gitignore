@@ -10,6 +10,7 @@ Ryujinx_*/
 work/
 /work-*/
 tools/
+logs/
 research/
 shader_translator/build/
 shader_translator/__pycache__/

@@ -113,16 +113,26 @@ static inline void *pthread_get_stackaddr_np(pthread_t t) {
 #define MACH_TASK_BASIC_INFO 20
 #define MACH_TASK_BASIC_INFO_COUNT 12
 typedef struct { uint64_t resident_size, virtual_size, resident_size_max; } mach_task_basic_info_data_t;
+#define TASK_VM_INFO 22
+#define TASK_VM_INFO_COUNT ((mach_msg_type_number_t)(sizeof(task_vm_info_data_t) / sizeof(int)))
+typedef struct { uint64_t phys_footprint, internal, resident_size; } task_vm_info_data_t;
 typedef int *task_info_t;
 static inline mach_port_t mach_task_self(void) { return 1; }
 static inline kern_return_t task_info(mach_port_t t, int flavor, task_info_t out, mach_msg_type_number_t *cnt) {
-    (void)t; (void)flavor; (void)cnt;
-    mach_task_basic_info_data_t *i = (mach_task_basic_info_data_t *)out;
+    (void)t; (void)cnt;
     FILE *f = fopen("/proc/self/statm", "r");
     if (!f) return KERN_FAILURE;
     unsigned long vm = 0, rss = 0;
     if (fscanf(f, "%lu %lu", &vm, &rss) != 2) { fclose(f); return KERN_FAILURE; }
     fclose(f);
+    if (flavor == TASK_VM_INFO) {
+        task_vm_info_data_t *v = (task_vm_info_data_t *)out;
+        v->phys_footprint = rss * compat_page_size();
+        v->internal = rss * compat_page_size();
+        v->resident_size = rss * compat_page_size();
+        return KERN_SUCCESS;
+    }
+    mach_task_basic_info_data_t *i = (mach_task_basic_info_data_t *)out;
     i->virtual_size = vm * compat_page_size(); i->resident_size = rss * compat_page_size(); i->resident_size_max = i->resident_size;
     return KERN_SUCCESS;
 }

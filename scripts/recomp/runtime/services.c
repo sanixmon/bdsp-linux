@@ -115,12 +115,16 @@ static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
         } else resp->result = AM_NO_MESSAGE;
         pthread_mutex_unlock(&g_klock);
         break;
-    case 5: OUT(uint8_t, 0) = 1; resp_size(resp, 1); break;   // GetOperationMode: Dock
-    case 6: OUT(uint32_t, 0) = 1; resp_size(resp, 4); break;  // GetPerformanceMode: Boost
+    case 5: OUT(uint8_t, 0) = (getenv("BDSP_HANDHELD") && atoi(getenv("BDSP_HANDHELD"))) ? 0 : 1; resp_size(resp, 1); break;   // GetOperationMode: 0=Handheld, 1=Dock
+    case 6: OUT(uint32_t, 0) = (getenv("BDSP_HANDHELD") && atoi(getenv("BDSP_HANDHELD"))) ? 0 : 1; resp_size(resp, 4); break;  // GetPerformanceMode: 0=Normal, 1=Boost
     case 8: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;   // GetBootMode
     case 9: OUT(uint8_t, 0) = 1; resp_size(resp, 1); break;   // GetCurrentFocusState: im Fokus
     case 13: case 61: EVENT_OUT(); break;                      // sleep lock/resolution event
-    case 60: OUT(int32_t, 0) = 1920; OUT(int32_t, 4) = 1080; resp_size(resp, 8); break;  // GetDefaultDisplayResolution
+    case 60: {
+        int hh = getenv("BDSP_HANDHELD") && atoi(getenv("BDSP_HANDHELD"));
+        OUT(int32_t, 0) = hh ? 1280 : 1920; OUT(int32_t, 4) = hh ? 720 : 1080; resp_size(resp, 8);
+        break;  // GetDefaultDisplayResolution
+    }
     case 10: case 11: case 12: case 20: case 30: case 31: case 900: resp_size(resp, 0x10); break;  // Sleep-Lock, PushToGeneralChannel, CpuBoost
     default: UNHANDLED("ICommonStateGetter");
     }

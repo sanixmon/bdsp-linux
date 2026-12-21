@@ -8,15 +8,18 @@
 static pthread_mutex_t outputs_lock = PTHREAD_MUTEX_INITIALIZER;
 static AudioOutput *outputs[8];
 static int outputs_active = 1;
+static float g_runtime_gain = -1.0f;
 
 #if defined(__APPLE__) || ((defined(__linux__) || defined(_WIN32)) && !defined(BDSP_NVN_NONE))
 static float output_gain(void) {
+    if (g_runtime_gain >= 0.0f && g_runtime_gain <= 1.0f) return g_runtime_gain;
     const char *value = getenv("BDSP_AUDIO_GAIN");
     if (value) {
         char *end;
         float gain = strtof(value, &end);
-        if (end != value && !*end && gain >= 0 && gain <= 1) return gain;
+        if (end != value && !*end && gain >= 0 && gain <= 1) { g_runtime_gain = gain; return gain; }
     }
+    g_runtime_gain = 1.0f;
     return 1.0f;
 }
 #endif
@@ -377,6 +380,41 @@ void audio_output_set_active(int active) {
             output_stop(out);
             out->started = started;
         }
+    }
+    pthread_mutex_unlock(&outputs_lock);
+}
+
+int audio_output_is_active(void) {
+    pthread_mutex_lock(&outputs_lock);
+    int a = outputs_active;
+    pthread_mutex_unlock(&outputs_lock);
+    return a;
+}
+
+float audio_output_get_gain(void) {
+    pthread_mutex_lock(&outputs_lock);
+#if defined(__APPLE__) || ((defined(__linux__) || defined(_WIN32)) && !defined(BDSP_NVN_NONE))
+    float g = output_gain();
+#else
+    float g = g_runtime_gain >= 0.0f ? g_runtime_gain : 1.0f;
+#endif
+    pthread_mutex_unlock(&outputs_lock);
+    return g;
+}
+
+void audio_output_set_gain(float gain) {
+    if (gain < 0.0f) gain = 0.0f;
+    if (gain > 1.0f) gain = 1.0f;
+    pthread_mutex_lock(&outputs_lock);
+    g_runtime_gain = gain;
+    for (int i = 0; i < 8; i++) {
+        AudioOutput *out = outputs[i];
+        if (!out) continue;
+#if defined(__APPLE__)
+        if (!out->failed && out->queue) AudioQueueSetParameter(out->queue, kAudioQueueParam_Volume, gain);
+#elif (defined(__linux__) || defined(_WIN32)) && !defined(BDSP_NVN_NONE)
+        if (!out->failed && out->stream) SDL_SetAudioStreamGain(out->stream, gain);
+#endif
     }
     pthread_mutex_unlock(&outputs_lock);
 }
